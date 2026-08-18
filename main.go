@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sync"
 	"time"
 
 	extapi "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -54,6 +55,11 @@ type yandexCloudDNSSolver struct {
 	client        *kubernetes.Clientset
 	dnsZoneClient dnssdk.DnsZoneClient
 	folder        string
+
+	// wif is initialised lazily and shared across challenges so the IAM
+	// token cache survives SDK rebuilds in setConfig.
+	wifOnce sync.Once
+	wif     *wifCredentials
 }
 
 // yandexCloudDNSConfig is a structure that is used to decode into when
@@ -227,18 +233,7 @@ func (c *yandexCloudDNSSolver) setConfig(ch *v1alpha1.ChallengeRequest) error {
 		return err
 	}
 
-	saBytes, err := c.loadSecretData(cfg.ServiceAccountKey, ch.ResourceNamespace)
-	if err != nil {
-		return err
-	}
-
-	key := &iamkey.Key{}
-	err = key.UnmarshalJSON(saBytes)
-	if err != nil {
-		return err
-	}
-
-	saKey, err := credentials.ServiceAccountKey(key)
+	creds, err := c.buildCredentials(cfg, ch.ResourceNamespace)
 	if err != nil {
 		return err
 	}
@@ -247,7 +242,7 @@ func (c *yandexCloudDNSSolver) setConfig(ch *v1alpha1.ChallengeRequest) error {
 		apiEndpoint = c.apiEndpoint
 	}
 
-	sdk, err := ycsdk.Build(context.Background(), options.WithCredentials(saKey), options.WithDiscoveryEndpoint(apiEndpoint))
+	sdk, err := ycsdk.Build(context.Background(), options.WithCredentials(creds), options.WithDiscoveryEndpoint(apiEndpoint))
 	if err != nil {
 		return err
 	}
@@ -256,6 +251,38 @@ func (c *yandexCloudDNSSolver) setConfig(ch *v1alpha1.ChallengeRequest) error {
 	c.folder = cfg.Folder
 
 	return nil
+}
+
+// buildCredentials selects the authentication mechanism:
+//
+//  1. authorized key from the Secret referenced by the solver config
+//     (original upstream behaviour, takes precedence when configured);
+//  2. Workload Identity Federation, enabled by YC_WIF_SA_ID (see
+//     wif_credentials.go) - no static key exists anywhere;
+//  3. Compute instance metadata service (instance/node service account).
+func (c *yandexCloudDNSSolver) buildCredentials(cfg yandexCloudDNSConfig, ns string) (credentials.Credentials, error) {
+	if cfg.ServiceAccountKey.Name != "" {
+		saBytes, err := c.loadSecretData(cfg.ServiceAccountKey, ns)
+		if err != nil {
+			return nil, err
+		}
+
+		key := &iamkey.Key{}
+		if err := key.UnmarshalJSON(saBytes); err != nil {
+			return nil, err
+		}
+
+		return credentials.ServiceAccountKey(key)
+	}
+
+	if os.Getenv(envWIFServiceAccountID) != "" {
+		c.wifOnce.Do(func() {
+			c.wif = newWIFCredentialsFromEnv()
+		})
+		return c.wif, nil
+	}
+
+	return credentials.InstanceServiceAccount(), nil
 }
 
 func (c *yandexCloudDNSSolver) loadSecretData(selector capi.SecretKeySelector, ns string) ([]byte, error) {
