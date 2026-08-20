@@ -1,3 +1,8 @@
+//go:build conformance
+
+// The ACME conformance fixture needs etcd/kube-apiserver test assets
+// (TEST_ASSET_ETCD); run with `go test -tags conformance` where they exist.
+
 package main
 
 import (

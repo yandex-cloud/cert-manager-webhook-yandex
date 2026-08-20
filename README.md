@@ -138,3 +138,49 @@ spec:
   dnsNames:
     - example.com
 ```
+
+## Keyless authentication (no static key)
+
+When the solver config carries no `serviceAccountSecretRef`, the webhook
+selects credentials in this order:
+
+1. **Workload Identity Federation** — enabled by setting `YC_WIF_SA_ID`.
+   The pod's projected ServiceAccount token is exchanged for an IAM token
+   of the target service account via OAuth 2.0 token exchange (RFC 8693);
+   no authorized key exists anywhere. Requires a workload identity
+   federation for the cluster's OIDC issuer and a federated credential
+   binding the webhook's `system:serviceaccount:<ns>:<name>` subject to
+   the service account.
+
+   | Env | Default | Meaning |
+   |---|---|---|
+   | `YC_WIF_SA_ID` | — (enables WIF) | target service account ID, used as exchange `audience` |
+   | `YC_WIF_TOKEN_FILE` | `/var/run/secrets/tokens/yc-wif/token` | projected ServiceAccount token path |
+   | `YC_WIF_TOKEN_URL` | `https://auth.yandex.cloud/oauth/token` | token exchange endpoint |
+
+   Deployment fragment:
+
+   ```yaml
+   volumes:
+     - name: yc-wif
+       projected:
+         sources:
+           - serviceAccountToken:
+               path: token
+               audience: <federation audience>
+               expirationSeconds: 3600
+   containers:
+     - name: webhook
+       env:
+         - name: YC_WIF_SA_ID
+           value: <service account id>
+       volumeMounts:
+         - name: yc-wif
+           mountPath: /var/run/secrets/tokens/yc-wif
+   ```
+
+2. **Compute instance metadata** — fallback when neither a Secret nor
+   `YC_WIF_SA_ID` is configured: tokens of the instance (node) service
+   account are taken from the metadata service. Note that on Kubernetes the
+   node service account is shared by every pod of the node unless metadata
+   access is restricted by network policy.
